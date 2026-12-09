@@ -14,6 +14,7 @@ import type {
 } from "../../../packages/shared/src/contract/types.ts";
 import worldMapJson from "./data/world_map.json" with { type: "json" };
 import { LEASE, PHASES, clockIndex, parseLease, type Lease } from "./lease.ts";
+import { playerIdOf } from "../../lib/players.ts";
 import schedulesJson from "./data/npc-schedules.json" with { type: "json" };
 import { bfs, buildAdjacency, liveLocIds, resolveTarget } from "./path.ts";
 
@@ -99,9 +100,6 @@ function locatedAt(ctx: ModuleContext, actorId: string): string | undefined {
   return ctx.query.links("located_in", actorId).find((l) => liveLoc(ctx, l.to))?.to;
 }
 
-function playerIdOf(ctx: ModuleContext): string {
-  return ctx.state.room.members.find((m) => m.role === "player")?.actorId ?? ctx.actorId;
-}
 
 function liveNpcs(ctx: ModuleContext): Entity[] {
   return Object.values(ctx.state.entities)
@@ -324,7 +322,7 @@ function tickProposals(ctx: ModuleContext, phase: Phase): Proposal[] {
   // 镜头保护：solo 房间的 actor.moved 会让镜头跟着每个 NPC 跑，末尾必须放回玩家所在地
   const playerLoc = ctx.state.room.scene.locId;
   if (!liveLoc(ctx, playerLoc)) return proposals;
-  const player = playerIdOf(ctx);
+  const player = playerIdOf(ctx.state, ctx.actorId);
   const present = liveNpcs(ctx)
     .filter((e) => (finalLoc.get(e.id) ?? locatedAt(ctx, e.id)) === playerLoc)
     .map((e) => e.id)

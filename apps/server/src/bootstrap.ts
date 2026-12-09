@@ -69,6 +69,9 @@ import { LlmSettings, loadPersistedLlmSettings } from "./settings.ts";
 import { appearanceById, loadScenarios } from "./scenarios.ts";
 import { loadLorebook, selectWorldInfo } from "./lorebook.ts";
 import { createDebugGate } from "./debug.ts";
+import { DeductionService } from "./deduction.service.ts";
+import { guardLlm, loadProtectedKeys, protectedKeysProvider } from "./proposal-guard.ts";
+import { installDeductionAudit } from "./deduction.audit.ts";
 import type { AppDeps } from "./routes.ts";
 import { isStoreFault } from "./store-fault.ts";
 import { prepareDurableDirectory } from "../../../packages/engine/src/store-write.ts";
@@ -290,6 +293,18 @@ export async function createApp(cfg: ServerConfig): Promise<App> {
         })
       : null;
   const llm = new LlmSwitch(remoteClient ?? offlineLlm);
+  // 模型提案的唯一丢弃层（复审 P0）：entity.create 与受保护属性写入在这里拦下；
+  // 模块/后台 job 不经过 LlmPort，trade/study 的合法新建不受影响。
+  const protectedAttrsFile = path.join(contentDir, "registry/protected-attrs.json");
+// 启动时先精确校验一次：文件缺失/为空直接起不来，避免运行期静默放行（#165 P1-1）
+loadProtectedKeys(protectedAttrsFile);
+// 预热 provider 缓存：启动校验通过后，运行期文件被删/换剧本读到坏文件都沿用本份（不静默放行、也不首回合就炸）
+const protectedKeysOf = protectedKeysProvider(protectedAttrsFile);
+protectedKeysOf();
+const guardedLlm = guardLlm(llm, protectedKeysOf, (drops) => {
+  // 被丢弃的模型提案要可观测（不静默）：只记 op/key，不落原文
+  console.warn(`[proposal-guard] 丢弃模型提案：${drops.map((d) => (d.key ? `${d.op}:${d.key}` : d.op)).join(", ")}`);
+});
   const settings = new LlmSettings({
     sw: llm,
     offline: offlineLlm,
@@ -388,7 +403,7 @@ export async function createApp(cfg: ServerConfig): Promise<App> {
       }
     : undefined;
   const rawTurn = new DefaultTurn({
-    store, arbiter, registry, modules, memory, llm, audit, auditPolicy, reality, impressions,
+    store, arbiter, registry, modules, memory, llm: guardedLlm, audit, auditPolicy, reality, impressions,
     ...(simPolicy && simPolicy.actionCostPerTurn > 0
       ? { actionPolicy: { attrKey: simPolicy.actionAttr, costPerTurn: simPolicy.actionCostPerTurn } }
       : {}),
@@ -496,7 +511,7 @@ export async function createApp(cfg: ServerConfig): Promise<App> {
   const gossipPolicy = await loadGossipPolicy(path.join(contentRoot, "v2", "gossip-policy.json"));
   const conversationPolicy = await loadConversationPolicy(path.join(contentRoot, "v2", "conversation-policy.json"));
   const talkBudget = new TalkBudget(conversationPolicy, now);
-  const gossipAgent = new GossipAgent({ llm, policy: gossipPolicy, conversation: conversationPolicy });
+  const gossipAgent = new GossipAgent({ llm: guardedLlm, policy: gossipPolicy, conversation: conversationPolicy });
   const gossip = new GossipHost({
     store, arbiter, messages: messageIndex, budget: talkBudget, agent: gossipAgent,
     policy: gossipPolicy, conversation: conversationPolicy, now,
@@ -528,7 +543,7 @@ export async function createApp(cfg: ServerConfig): Promise<App> {
     modes: conversationModes,
     policy: conversationPolicy,
     scene: new SceneManager(conversationScene, now),
-    npc: new NpcAgent({ llm, modes: conversationModes, policy: conversationPolicy, ...(worldInfoFor ? { worldInfo: worldInfoFor } : {}) }),
+    npc: new NpcAgent({ llm: guardedLlm, modes: conversationModes, policy: conversationPolicy, ...(worldInfoFor ? { worldInfo: worldInfoFor } : {}) }),
     audit: conversationAudit,
     budget: talkBudget,
     // #153 复审 P1：行动点必须在默认路径（v2 会话）上也生效
@@ -591,13 +606,19 @@ export async function createApp(cfg: ServerConfig): Promise<App> {
   }
 
   const roomActivity = new RoomActivity();
+  // 推理判定审计（P2）：旁路 jsonl，不进世界状态
+  installDeductionAudit(dataRoot);
+
+  // 推理板动作（3.9.0）：直接调 deduction 模块工具，不进回合
+  const deduction = new DeductionService({ store, arbiter, registry, modules, llm, dataDir: dataRoot });
+
   const map = new MapService({
     store,
     turn,
     arbiter,
     modules,
     dialogue,
-    llm,
+    llm: guardedLlm,
     registry,
     memory,
     contentDir,
@@ -713,6 +734,7 @@ export async function createApp(cfg: ServerConfig): Promise<App> {
     /** dev/v2 群聊回合宿主（HTTP 接线见 routes.ts；#90 快照保存需要 dataDir 定位房间文件） */
     ...(simPolicy?.autoChat ? { autoChat: simPolicy.autoChat } : {}),
     conversation: { host: conversation, modes: conversationModes, dataDir: dataRoot },
+    deduction,
     turn,
     map,
     simClock,
